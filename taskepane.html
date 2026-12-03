@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Import Order of Play</title>
+  <script src="https://officeapis.public.onecdn.static.microsoft/1/office.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+  <style>
+    body { font: 15px system-ui, sans-serif; padding: 16px; color: #234657; }
+    #drop { border: 2px dashed #608395; padding: 14px; background: #f3f8fa; }
+    input, button, textarea { margin-top: 8px; }
+    textarea { box-sizing: border-box; width: 100%; }
+    #status { min-height: 2em; }
+  </style>
+</head>
+<body>
+  <h2>Import Order of Play</h2>
+  <p>Test: un solo campo, con orari già nel fuso di Roma.</p>
+  <div id="drop">
+    <label for="file">Trascina qui un PNG/JPEG oppure seleziona il file:</label>
+    <input id="file" type="file" accept=".png,.jpg,.jpeg" disabled>
+  </div>
+  <p id="status" role="status">Apri questo pannello da Excel per il web.</p>
+  <label for="ocr">Testo riconosciuto (puoi correggerlo)</label>
+  <textarea id="ocr" rows="10"></textarea>
+  <button id="preview" type="button" disabled>Aggiorna anteprima</button>
+
+<script>
+const el = id => document.getElementById(id);
+const status = el("status");
+const fileInput = el("file");
+const previewButton = el("preview");
+let ready = false;
+let busy = false;
+
+function parseSchedule(text) {
+  const blocks = [];
+  let block;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const m = /^(?:(not before)\s+)?(\d{1,2}):(\d{2})\s*([ap]m)?$/i.exec(line);
+    if (!m) {
+      if (block) block.lines.push(line);
+      continue;
+    }
+    let h = Number(m[2]);
+    if (Number(m[3]) > 59 || (m[4] ? h < 1 || h > 12 : h > 23)) {
+      throw new Error(`Orario non valido: ${line}`);
+    }
+    if (m[4]) h = h % 12 + (m[4].toLowerCase() === "pm" ? 12 : 0);
+    block = {
+      time: `${m[1] ? "not before " : ""}${String(h).padStart(2, "0")}:${m[3]}`,
+      lines: []
+    };
+    blocks.push(block);
+  }
+
+  if (!blocks.length || blocks.length > 15) {
+    throw new Error("Servono da 1 a 15 partite con orari espliciti.");
+  }
+
+  return blocks.map(({ time, lines }) => {
+    const sides = lines.join("\n").split(/\s+[–—-]\s+/);
+    if (sides.length !== 2) {
+      throw new Error(`Controlla il trattino tra gli avversari alle ${time}.`);
+    }
+    const teams = sides.map(side =>
+      side.split(/\n|[ \t]*\/[ \t]*/).map(name =>
+        name.replace(/^\[\d+\]\s*/, "").replace(/\s*\([A-Z]{3}\)$/i, "").trim()
+      )
+    );
+    const validName = name =>
+      /^\p{L}[\p{L}\p{M} .'’\-]*$/u.test(name) && name.includes(" ");
+    if (teams[0].length !== teams[1].length ||
+        teams.some(team => team.length > 2 || !team.every(validName))) {
+      throw new Error(`Controlla i nomi dei giocatori alle ${time}.`);
+    }
+    return [time, teams.map(team => team.join(" / ")).join(" - "), "PM"];
+  });
+}
+
+async function writePreview() {
+  const rows = parseSchedule(el("ocr").value);
+  await Excel.run(async ctx => {
+    const sheet = ctx.workbook.worksheets.getItem("Tomorrow's LS");
+    const anchor = sheet.getRange("G60");
+    anchor.load("values");
+    await ctx.sync();
+    if (anchor.values[0][0] !== "ADD-IN TEST PREVIEW") {
+      throw new Error("Apri il workbook con l’area di test già predisposta.");
+    }
+    const target = sheet.getRange("G63:I77");
+    target.clear("Contents");
+    target.numberFormat = Array.from({ length: 15 }, () => ["@", "@", "@"]);
+    sheet.getRange(`G63:I${62 + rows.length}`).values = rows;
+    sheet.getRange("G61").values = [[`Anteprima: ${rows.length} partite. Calendario invariato.`]];
+    await ctx.sync();
+  });
+  status.textContent = `${rows.length} partite in anteprima. Verifica nomi e orari.`;
+}
+
+async function run(action) {
+  if (!ready || busy) return;
+  busy = fileInput.disabled = previewButton.disabled = true;
+  try {
+    await action();
+  } catch (error) {
+    status.textContent = `${error.message} Potrebbe essere ancora visibile l’ultima anteprima riuscita.`;
+  } finally {
+    busy = fileInput.disabled = previewButton.disabled = false;
+  }
+}
+
+function readImage(file) {
+  if (!file) return;
+  return run(async () => {
+    if (!["image/png", "image/jpeg"].includes(file.type) || file.size > 10000000) {
+      throw new Error("Scegli un PNG o JPEG da massimo 10 MB.");
+    }
+    if (!window.Tesseract) throw new Error("La libreria OCR non è disponibile.");
+    status.textContent = "Lettura dello screenshot…";
+    el("ocr").value = "";
+    const worker = await Tesseract.createWorker("eng");
+    try {
+      const { data } = await worker.recognize(file);
+      el("ocr").value = data.text;
+    } finally {
+      await worker.terminate();
+    }
+    await writePreview();
+  });
+}
+
+fileInput.addEventListener("change", () => {
+  const file = fileInput.files[0];
+  fileInput.value = "";
+  readImage(file);
+});
+el("drop").addEventListener("dragover", e => e.preventDefault());
+el("drop").addEventListener("drop", e => {
+  e.preventDefault();
+  readImage(e.dataTransfer.files[0]);
+});
+previewButton.addEventListener("click", () => run(writePreview));
+
+if (window.Office) {
+  Office.onReady(({ host }) => {
+    if (host !== Office.HostType.Excel) return;
+    ready = true;
+    fileInput.disabled = previewButton.disabled = false;
+    status.textContent = "Pronto. Seleziona o trascina uno screenshot.";
+  });
+} else {
+  status.textContent = "Office.js non è stato caricato. Verifica la connessione.";
+}
+</script>
+</body>
+</html>
