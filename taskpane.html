@@ -289,5 +289,119 @@ Office.onReady(({ host }) => {
   });
 });
 </script>
+  <script>
+Office.onReady(({ host }) => {
+  if (host !== Office.HostType.Excel) return;
+
+  const preview = document.getElementById("preview");
+  const ocr = document.getElementById("ocr");
+  if (!preview || !ocr || document.getElementById("ls-confirm")) return;
+
+  preview.insertAdjacentHTML("afterend", `
+    <fieldset style="margin-top:12px">
+      <legend>Importa nel Live Schedule</legend>
+      <label>Riga dell'intestazione del campo
+        <input id="ls-header" type="number" min="5" max="29">
+      </label><br>
+      <label><input id="ls-verified" type="checkbox">
+        Ho verificato le partite, gli orari e il campo.</label><br>
+      <button id="ls-confirm" type="button">Conferma importazione</button>
+      <p id="ls-result" role="status"></p>
+    </fieldset>`);
+
+  const get = id => document.getElementById(id);
+  const button = get("ls-confirm");
+  const verified = get("ls-verified");
+  const result = get("ls-result");
+  const reset = () => { verified.checked = false; };
+  ocr.addEventListener("input", reset);
+  preview.addEventListener("click", reset);
+  get("ls-header").addEventListener("input", reset);
+  for (const [id, event] of [
+    ["file", "change"], ["drop", "drop"], ["oop-paste", "paste"], ["oop-read", "click"]
+  ]) get(id)?.addEventListener(event, reset);
+
+  const empty = v => v === "" || v == null;
+  const norm = v => String(v ?? "").normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "").trim().replace(/\s+/g, " ").toLowerCase();
+  const key = v => {
+    const sides = String(v ?? "").split(/\s+[-–—]\s+/);
+    return sides.length === 2
+      ? sides.map(s => s.split("/").map(norm).sort().join("/")).sort().join("|")
+      : "";
+  };
+
+  button.addEventListener("click", async () => {
+    if (button.disabled || preview.disabled) return;
+    button.disabled = true;
+    let submitted = false;
+    try {
+      const headerRow = Number(get("ls-header").value);
+      if (!verified.checked || !Number.isInteger(headerRow) ||
+          headerRow < 5 || headerRow > 29) {
+        throw new Error("Indica la riga del campo e spunta la verifica.");
+      }
+      const rows = parseSchedule(ocr.value);
+      const outcome = await Excel.run(async ctx => {
+        const sheet = ctx.workbook.worksheets.getItem("Tomorrow's LS");
+        const live = sheet.getRange("B4:F30");
+        const staged = sheet.getRange("G63:I77");
+        live.load("text,formulas");
+        staged.load("values");
+        await ctx.sync();
+
+        const shown = staged.values.filter(r => r.some(v => !empty(v)));
+        if (JSON.stringify(shown) !== JSON.stringify(rows)) {
+          throw new Error("Premi Aggiorna anteprima e verifica di nuovo le righe.");
+        }
+        const header = headerRow - 4;
+        const h = live.text[header];
+        if (norm(h[0]) !== "start-time" || !norm(h[1]) || norm(h[2]) !== "status") {
+          throw new Error("Indica la riga con Start-time, nome del campo e Status.");
+        }
+
+        const seen = new Set(live.text.map(r => key(r[1])).filter(Boolean));
+        for (const [, match] of rows) {
+          const k = key(match);
+          if (!k || seen.has(k)) throw new Error(`Partita non valida o già presente: ${match}`);
+          seen.add(k);
+        }
+
+        let first = header + 1;
+        let end = live.text.length;
+        for (let i = first; i < live.text.length; i++) {
+          const r = live.text[i];
+          if (norm(r[0]) === "start-time" || (norm(r[1]) && !key(r[1]))) {
+            end = i;
+            break;
+          }
+          if (live.formulas[i].some(v => !empty(v))) first = i + 1;
+        }
+        if (first + rows.length > end) {
+          throw new Error(`Non ci sono abbastanza righe libere in ${h[1]}.`);
+        }
+
+        const address = `B${first + 4}:D${first + 3 + rows.length}`;
+        const target = sheet.getRange(address);
+        target.numberFormat = rows.map(() => ["@", "@", "@"]);
+        target.values = rows;
+        const message = `${rows.length} partite importate in ${h[1]} (${address}).`;
+        sheet.getRange("H81").values = [[message]];
+        submitted = true;
+        await ctx.sync();
+        return message;
+      });
+      result.textContent = outcome;
+      reset();
+    } catch (error) {
+      result.textContent = submitted
+        ? `Controlla il calendario prima di riprovare: ${error.message}`
+        : `Importazione bloccata: ${error.message}`;
+    } finally {
+      button.disabled = false;
+    }
+  });
+});
+</script>
 </body>
 </html>
