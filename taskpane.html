@@ -37,45 +37,63 @@ let busy = false;
 function parseSchedule(text) {
   const blocks = [];
   let block;
+
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim();
-    if (!line) continue;
-    const m = /^(?:(not before)\s+)?(\d{1,2}):(\d{2})\s*([ap]m)?$/i.exec(line);
+    if (!line || /^(?:QF|SF|F|R\d+)$/i.test(line)) continue;
+
+    if (/^(?:exhibition|matches may be moved\b)/i.test(line)) {
+      if (block && !block.lines.length) blocks.pop();
+      block = null;
+      continue;
+    }
+
+    if (/^(?:followed\s+by|a seguire)$/i.test(line)) {
+      block = { time: "A seguire", lines: [] };
+      blocks.push(block);
+      continue;
+    }
+
+    const m = /^(?:(starting\s+at|starts?\s+at|not\s+before)\s+)?(\d{1,2}):(\d{2})\s*([ap]\.?m\.?)?$/i.exec(line);
     if (!m) {
       if (block) block.lines.push(line);
       continue;
     }
-    let h = Number(m[2]);
-    if (Number(m[3]) > 59 || (m[4] ? h < 1 || h > 12 : h > 23)) {
+
+    let hour = Number(m[2]);
+    if (Number(m[3]) > 59 || (m[4] ? hour < 1 || hour > 12 : hour > 23)) {
       throw new Error(`Orario non valido: ${line}`);
     }
-    if (m[4]) h = h % 12 + (m[4].toLowerCase() === "pm" ? 12 : 0);
-    block = {
-      time: `${m[1] ? "not before " : ""}${String(h).padStart(2, "0")}:${m[3]}`,
-      lines: []
-    };
+    if (m[4]) hour = hour % 12 + (/^p/i.test(m[4]) ? 12 : 0);
+
+    const prefix = /^not/i.test(m[1] || "") ? "not before " : "";
+    block = { time: `${prefix}${String(hour).padStart(2, "0")}:${m[3]}`, lines: [] };
     blocks.push(block);
   }
 
-  if (!blocks.length || blocks.length > 15) {
-    throw new Error("Servono da 1 a 15 partite con orari espliciti.");
+  if (blocks.length < 1 || blocks.length > 15) {
+    throw new Error("Servono da 1 a 15 partite con orario o indicazione A seguire.");
   }
 
   return blocks.map(({ time, lines }) => {
-    const sides = lines.join("\n").split(/\s+[–—-]\s+/);
+    const sides = lines.join("\n").split(/\s+(?:vs\.?|[-–—])\s+/i);
     if (sides.length !== 2) {
-      throw new Error(`Controlla il trattino tra gli avversari alle ${time}.`);
+      throw new Error(`Controlla il separatore «vs» nella partita: ${time}.`);
     }
+
     const teams = sides.map(side =>
       side.split(/\n|[ \t]*\/[ \t]*/).map(name =>
-        name.replace(/^\[\d+\]\s*/, "").replace(/\s*\([A-Z]{3}\)$/i, "").trim()
+        name.trim()
+          .replace(/^\[\d+\]\s*/, "")
+          .replace(/\s*\([A-Z]{3}\)$/, "")
+          .replace(/\s+(?:FRA|CRO|ITA|GER|CHN|GBR|POL|SRB)$/, "")
+          .trim()
       )
     );
-    const validName = name =>
-      /^\p{L}[\p{L}\p{M} .'’\-]*$/u.test(name) && name.includes(" ");
+    const validName = name => /^\p{L}[\p{L}\p{M} .'’\-]*$/u.test(name) && name.includes(" ");
     if (teams[0].length !== teams[1].length ||
         teams.some(team => team.length > 2 || !team.every(validName))) {
-      throw new Error(`Controlla i nomi dei giocatori alle ${time}.`);
+      throw new Error(`Controlla i nomi nella partita: ${time}.`);
     }
     return [time, teams.map(team => team.join(" / ")).join(" - "), "PM"];
   });
