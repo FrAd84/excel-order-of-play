@@ -156,5 +156,95 @@ if (window.Office) {
   status.textContent = "Office.js non è stato caricato. Verifica la connessione.";
 }
 </script>
+  <script>
+Office.onReady(({ host }) => {
+  if (host !== Office.HostType.Excel) return;
+
+  const box = document.getElementById("drop");
+  box.insertAdjacentHTML("afterend", `
+    <fieldset style="margin:12px 0">
+      <legend>Importa da URL</legend>
+      <label for="oop-url">Link pubblico HTTPS dell’Order of Play</label>
+      <input id="oop-url" type="url" autocomplete="off"
+             placeholder="https://…" style="width:100%">
+      <button id="oop-read" type="button">Leggi da URL</button>
+    </fieldset>`);
+
+  const input = document.getElementById("oop-url");
+  const button = document.getElementById("oop-read");
+  const ocr = document.getElementById("ocr");
+  const status = document.getElementById("status");
+
+  button.addEventListener("click", async () => {
+    if (button.disabled || document.getElementById("preview").disabled ||
+        document.getElementById("ls-confirm")?.disabled) return;
+
+    button.disabled = true;
+    try {
+      await run(async () => {
+        const address = input.value.trim();
+        input.value = "";
+        ocr.value = "";
+        ocr.dispatchEvent(new Event("input", { bubbles: true }));
+        for (const id of ["ls-date", "ls-tournament", "ls-court"]) {
+          const field = document.getElementById(id);
+          if (field) field.value = "";
+        }
+
+        let url;
+        try { url = new URL(address); }
+        catch { throw new Error("Incolla un indirizzo HTTPS completo."); }
+        if (url.protocol !== "https:" || url.username || url.password) {
+          throw new Error("Usa un link pubblico HTTPS, senza credenziali.");
+        }
+
+        status.textContent = "Lettura della fonte…";
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 12000);
+        let text;
+        try {
+          const response = await fetch(url, {
+            credentials: "omit",
+            referrerPolicy: "no-referrer",
+            cache: "no-store",
+            signal: controller.signal
+          });
+          if (!response.ok) throw new Error(`La fonte risponde HTTP ${response.status}.`);
+
+          const type = (response.headers.get("content-type") || "").toLowerCase();
+          if (type.startsWith("text/plain")) {
+            text = await response.text();
+          } else if (type.startsWith("text/html")) {
+            const template = document.createElement("template");
+            template.innerHTML = await response.text();
+            const blocks = template.content.querySelectorAll("pre");
+            if (blocks.length !== 1) {
+              throw new Error("Pagina leggibile, ma formato non supportato.");
+            }
+            text = blocks[0].textContent;
+          } else {
+            throw new Error("Formato non supportato: questo test non legge PDF o immagini.");
+          }
+        } catch (error) {
+          if (error.name === "AbortError") throw new Error("Tempo di lettura scaduto.");
+          if (error instanceof TypeError) {
+            throw new Error("Fonte non leggibile dal pannello: possibile blocco CORS o errore di rete.");
+          }
+          throw error;
+        } finally {
+          clearTimeout(timer);
+        }
+
+        ocr.value = text.trim();
+        ocr.dispatchEvent(new Event("input", { bubbles: true }));
+        await writePreview();
+        status.textContent += " Prima di confermare, verifica data, campo e orari di Roma.";
+      });
+    } finally {
+      button.disabled = false;
+    }
+  });
+});
+</script>
 </body>
 </html>
